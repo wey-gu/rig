@@ -106,6 +106,14 @@ pub enum CompletionError {
     #[error("ResponseError: {0}")]
     ResponseError(String),
 
+    /// A complete streamed tool call contained arguments that could not be parsed.
+    #[error("ResponseError: tool call `{tool_name}` arrived with malformed JSON input: {source}")]
+    MalformedToolArguments {
+        tool_name: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
     /// Error returned by the completion model provider
     #[error("ProviderError: {0}")]
     ProviderError(String),

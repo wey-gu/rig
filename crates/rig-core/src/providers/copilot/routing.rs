@@ -165,8 +165,8 @@ struct CatalogInner {
 
 /// Shared record of which completion endpoint each Copilot model must use.
 ///
-/// Cheap to clone; clones share state. See the [module docs](self) for the
-/// resolution order.
+/// Clones share state. A learned route takes precedence over the model catalog.
+/// If the catalog has no route, routing falls back to the model-name rule.
 #[derive(Clone)]
 pub struct CopilotRouteCatalog {
     inner: Arc<CatalogInner>,

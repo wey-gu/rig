@@ -16,6 +16,7 @@ still required by Nowledge Mem after upgrading from its v0.38.2 fork.
 | Delta-less Responses output | Recover unseen text/refusal parts from done/completed frames without duplicating streamed parts |
 | Copilot Responses-only models | Route completions by the model's declared `supported_endpoints` (cached `GET /models`), retry once on the other endpoint after `unsupported_api_for_model`, share the catalog across clients (nowledge-co/mem#9880) |
 | Mem Bazel source contract tests | Export the OAuth sources through a small Bazel package |
+| Background skill proposals | Report malformed completed tool arguments as a typed error. Opted-in callers can reissue the model turn once after accounting for its terminal usage. The rejected response runs no tools. |
 | Mem search dependency alignment | Pin the optional LanceDB adapter to 0.33.0 / Lance 9, matching the App search projection; retain Arrow 58 |
 
 Upstream now covers noninteractive authentication, Anthropic string tool-input

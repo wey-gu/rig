@@ -8,7 +8,7 @@ use crate::{
     agent::completion::{PreparedCompletionRequest, build_prepared_completion_request},
     agent::hook::{
         AgentHook, HookContext, HookStack, InvalidToolCallAction, ModelSelection,
-        ModelSelectionAction, ModelTurnFinished, ReasoningDelta, StepEventKind,
+        ModelSelectionAction, ModelTurnFinished, ReasoningDelta, RetryRequest, StepEventKind,
         StreamResponseFinish, TextDelta, ToolCallDelta,
     },
     agent::prompt_request::{assistant_text_from_choice, is_empty_assistant_turn},
@@ -257,6 +257,7 @@ impl From<rig_core::memory::MemoryError> for StreamingError {
 pub struct StreamingPromptRequest {
     /// The hook-aware driver this streaming request configures and runs.
     runner: AgentRunner,
+    malformed_tool_retry: Option<String>,
 }
 
 impl StreamingPromptRequest {
@@ -271,6 +272,7 @@ impl StreamingPromptRequest {
     pub fn from_agent(agent: &Agent, prompt: impl Into<Message>) -> StreamingPromptRequest {
         StreamingPromptRequest {
             runner: AgentRunner::from_agent(agent, prompt),
+            malformed_tool_retry: None,
         }
     }
 
@@ -313,10 +315,20 @@ impl StreamingPromptRequest {
         self
     }
 
+    /// Give one completed response with malformed arguments for this tool a
+    /// corrective model call. The rejected response dispatches no tools. The
+    /// correction consumes the existing total model-call budget.
+    pub fn retry_malformed_tool_arguments_once(mut self, name: impl Into<String>) -> Self {
+        self.malformed_tool_retry = Some(name.into());
+        self
+    }
+
     forward_prompt_setters!(runner);
 
     async fn send(self) -> StreamingResult {
-        self.runner.stream().await
+        self.runner
+            .stream_with_malformed_tool_retry(self.malformed_tool_retry)
+            .await
     }
 }
 
@@ -930,6 +942,8 @@ pub(crate) struct StreamingTurnSource {
     /// Whether any hook is present — gates building the (history-cloning)
     /// invalid-tool diagnostic context.
     has_hooks: bool,
+    malformed_tool_retry: Option<String>,
+    malformed_tool_retry_used: bool,
 }
 
 impl StreamingTurnSource {
@@ -938,6 +952,7 @@ impl StreamingTurnSource {
         agent_name: String,
         created_agent_span: bool,
         record_telemetry_content: bool,
+        malformed_tool_retry: Option<String>,
     ) -> Self {
         Self {
             // Nothing has streamed yet, so the last final choice is nothing.
@@ -953,6 +968,8 @@ impl StreamingTurnSource {
             observes_reasoning_delta: hooks.observes(StepEventKind::ReasoningDelta),
             observes_tool_call_delta: hooks.observes(StepEventKind::ToolCallDelta),
             has_hooks: !hooks.is_empty(),
+            malformed_tool_retry,
+            malformed_tool_retry_used: false,
         }
     }
 
@@ -998,6 +1015,10 @@ impl TurnSource for StreamingTurnSource {
             // included. Both surfaces read it from the same carrier, so they
             // cannot report different numbers for the same attempt.
             let attempt_max_tokens = prepared.max_tokens;
+            let recoverable_tool = self.malformed_tool_retry.as_ref().filter(|name| {
+                prepared.allowed_tool_names.contains(*name)
+                    && prepared.executable_tool_names.contains(*name)
+            });
 
             let mut stream = match prepared
                 .builder
@@ -1078,9 +1099,18 @@ impl TurnSource for StreamingTurnSource {
                 }};
             }
 
+            let mut malformed_tool = None;
             'turn: while let Some(item) = stream.next().await {
                 let item = match item {
                     Ok(item) => item,
+                    Err(err @ CompletionError::MalformedToolArguments { .. })
+                        if matches!(&err, CompletionError::MalformedToolArguments { tool_name, .. }
+                            if recoverable_tool == Some(tool_name))
+                            && !provider_final_seen =>
+                    {
+                        malformed_tool.get_or_insert(err);
+                        continue;
+                    }
                     Err(err) => {
                         yield Err(err.into());
                         return;
@@ -1093,6 +1123,11 @@ impl TurnSource for StreamingTurnSource {
                     )
                     .into());
                     return;
+                }
+                // The rejected turn has no executable output. Only consume its
+                // terminal record now so the provider call is still accounted.
+                if malformed_tool.is_some() && !matches!(&item, StreamedAssistantContent::Final(_)) {
+                    continue;
                 }
                 let mut events: VecDeque<StreamedTurnEvent> = match assembler.ingest(&item) {
                     Ok(events) => events.into(),
@@ -1317,6 +1352,32 @@ impl TurnSource for StreamingTurnSource {
                         .to_string(),
                 )
                 .into());
+                return;
+            }
+
+            if let (Some(err), Some(tool_name)) = (malformed_tool, recoverable_tool) {
+                let finish_reason = stream.response.as_ref().and_then(|response| response.finish_reason.as_ref());
+                if self.malformed_tool_retry_used
+                    || run.turn() >= runner.config.max_turns
+                    || finish_reason == Some(&crate::completion::FinishReason::Length)
+                {
+                    yield Err(err.into());
+                    return;
+                }
+                self.malformed_tool_retry_used = true;
+                let mut rejected = assembler.finish(stream.message_id.clone(), &[]);
+                rejected.choice.clear();
+                rejected.internal_call_ids.clear();
+                let feedback = format!(
+                    "The previous tool call had invalid JSON arguments. Reissue the {tool_name} call with valid JSON matching its schema if still needed.",
+                );
+                if let Err(err) = run.streamed_turn(rejected)
+                    .and_then(|()| run.retry_model_turn(RetryRequest::Feedback(feedback)))
+                {
+                    yield Err(Box::new(err).into());
+                    return;
+                }
+                yield Ok(MultiTurnStreamItem::ModelTurnRetried { turn: hook_ctx.turn() });
                 return;
             }
 
@@ -1551,6 +1612,13 @@ impl AgentRunner {
     /// `drive_agent`, so the two behave identically apart from the streamed
     /// delta events.
     pub async fn stream(self) -> StreamingResult {
+        self.stream_with_malformed_tool_retry(None).await
+    }
+
+    async fn stream_with_malformed_tool_retry(
+        self,
+        malformed_tool_retry: Option<String>,
+    ) -> StreamingResult {
         let (agent_span, created_agent_span) = self.open_agent_span();
 
         let (history_override, memory_handle) = match self.resolve_history_and_memory().await {
@@ -1571,6 +1639,7 @@ impl AgentRunner {
             self.agent_name_or_default().to_string(),
             created_agent_span,
             self.config.record_telemetry_content,
+            malformed_tool_retry,
         );
 
         // The blocking surface folds this same engine; the streaming surface
@@ -6161,6 +6230,146 @@ mod migrated_tests {
         assert_eq!(observed[0].3, "rejected");
         assert_eq!(observed[1].2, "accepted");
         assert_eq!(observed[1].3, "accepted");
+    }
+
+    #[tokio::test]
+    async fn malformed_arguments_retry_only_one_model_turn_and_preserve_call_usage() {
+        for (opt_in, repeat_malformed, expected_usage, expected_retry, expected_tools) in [
+            (true, false, vec![3, 5, 7, 11], 1, vec![1, 4]),
+            (true, true, vec![3, 5, 5], 1, vec![1]),
+            (false, false, vec![3], 0, vec![1]),
+        ] {
+            let tool =
+                |id, x| MockStreamEvent::tool_call(id, "add", serde_json::json!({"x": x, "y": 2}));
+            let malformed_turn = vec![
+                tool("discarded-before", 2),
+                MockStreamEvent::tool_call_name_delta("broken", "add"),
+                MockStreamEvent::tool_call_arguments_delta("broken", r#"{"x":"bad" "y":2}"#),
+                MockStreamEvent::ToolInputEnd {
+                    id: "broken".to_owned(),
+                },
+                tool("discarded-after", 3),
+                MockStreamEvent::final_response_with_total_tokens(5),
+            ];
+            let next_turn = if repeat_malformed {
+                malformed_turn.clone()
+            } else {
+                vec![
+                    tool("corrected", 4),
+                    MockStreamEvent::final_response_with_total_tokens(7),
+                ]
+            };
+            let model = MockCompletionModel::from_stream_turns([
+                vec![
+                    tool("previous", 1),
+                    MockStreamEvent::final_response_with_total_tokens(3),
+                ],
+                malformed_turn,
+                next_turn,
+                vec![
+                    MockStreamEvent::text("Done"),
+                    MockStreamEvent::final_response_with_total_tokens(11),
+                ],
+            ]);
+            let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+            let request = agent.stream_prompt("add values").max_turns(4);
+            let request = if opt_in {
+                request.retry_malformed_tool_arguments_once("add")
+            } else {
+                request
+            };
+            let mut stream = request.await;
+            let mut completion_usage = Vec::new();
+            let mut committed = Vec::new();
+            let mut retries = 0;
+            let mut finished = false;
+            let mut malformed = false;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(MultiTurnStreamItem::CompletionCall(call)) => {
+                        completion_usage.push(call.usage.total_tokens)
+                    }
+                    Ok(MultiTurnStreamItem::ModelTurnRetried { turn }) => {
+                        assert_eq!(turn, 2);
+                        retries += 1;
+                    }
+                    Ok(MultiTurnStreamItem::ToolExecutionCommitted { tool_call, .. }) => {
+                        committed.push(tool_call.function.arguments["x"].as_i64().unwrap());
+                    }
+                    Ok(MultiTurnStreamItem::FinalResponse(response)) => {
+                        let history = serde_json::to_string(&response.messages().unwrap()).unwrap();
+                        assert!(history.contains("previous"));
+                        assert!(history.contains("corrected"));
+                        assert!(history.contains("invalid JSON arguments"));
+                        assert!(!history.contains("discarded-before"));
+                        assert!(!history.contains("discarded-after"));
+                        assert!(!history.contains("broken"));
+                        finished = true;
+                    }
+                    Err(StreamingError::Completion(CompletionError::MalformedToolArguments {
+                        tool_name,
+                        ..
+                    })) => {
+                        assert_eq!(tool_name, "add");
+                        malformed = true;
+                    }
+                    Err(err) => panic!("unexpected error: {err}"),
+                    _ => {}
+                }
+            }
+            assert_eq!(completion_usage, expected_usage);
+            assert_eq!(committed, expected_tools);
+            assert_eq!(retries, expected_retry);
+            assert_eq!(finished, opt_in && !repeat_malformed);
+            assert_eq!(malformed, !finished);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_arguments_require_a_terminal_record_and_model_call_budget() {
+        for (has_terminal, max_turns, expected_typed_error) in [(false, 4, false), (true, 1, true)]
+        {
+            let mut events = vec![
+                MockStreamEvent::tool_call_name_delta("broken", "add"),
+                MockStreamEvent::tool_call_arguments_delta("broken", r#"{"x":2,"y":}"#),
+                MockStreamEvent::ToolInputEnd {
+                    id: "broken".to_owned(),
+                },
+            ];
+            if has_terminal {
+                events.push(MockStreamEvent::final_response_with_total_tokens(5));
+            }
+            let model = MockCompletionModel::from_stream_turns([events]);
+            let agent = AgentBuilder::new(model).tool(MockAddTool).build();
+            let mut stream = agent
+                .stream_prompt("add values")
+                .max_turns(max_turns)
+                .retry_malformed_tool_arguments_once("add")
+                .await;
+            let mut completed_calls = 0;
+            let mut final_error = None;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(MultiTurnStreamItem::CompletionCall(_)) => completed_calls += 1,
+                    Ok(MultiTurnStreamItem::ModelTurnRetried { .. }) => panic!("unexpected retry"),
+                    Ok(MultiTurnStreamItem::ToolExecutionCommitted { .. }) => {
+                        panic!("malformed tool ran")
+                    }
+                    Ok(MultiTurnStreamItem::FinalResponse(_)) => panic!("invalid turn completed"),
+                    Err(error) => final_error = Some(error),
+                    Ok(_) => {}
+                }
+            }
+            assert_eq!(completed_calls, usize::from(has_terminal));
+            let error = final_error.expect("malformed response must fail");
+            assert_eq!(
+                matches!(
+                    error,
+                    StreamingError::Completion(CompletionError::MalformedToolArguments { .. })
+                ),
+                expected_typed_error,
+            );
+        }
     }
 
     #[tokio::test]

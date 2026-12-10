@@ -691,9 +691,15 @@ impl PartsAccumulator {
                             // The wire promised a complete block; malformed input
                             // is a response defect, never a silent drop.
                             UnparseableToolInput::Error => {
-                                return Err(CompletionError::ResponseError(format!(
-                                    "tool call `{name}` arrived with malformed JSON input: {err}"
-                                )));
+                                if overflowed {
+                                    return Err(CompletionError::ResponseError(format!(
+                                        "tool call `{name}` arrived with malformed JSON input: {err}"
+                                    )));
+                                }
+                                return Err(CompletionError::MalformedToolArguments {
+                                    tool_name: name,
+                                    source: err,
+                                });
                             }
                             // A completion probe: the input may still be extended.
                             UnparseableToolInput::Keep => {
@@ -1391,7 +1397,11 @@ mod tests {
         let err = accumulator
             .tool_input_end(end("call_1", UnparseableToolInput::Error))
             .expect_err("malformed complete input must error");
-        assert!(err.to_string().contains("get_weather"));
+        assert!(matches!(
+            err,
+            CompletionError::MalformedToolArguments { tool_name, .. } if tool_name == "get_weather"
+        ));
+        assert!(!accumulator.saw_tool_call());
     }
 
     #[test]
