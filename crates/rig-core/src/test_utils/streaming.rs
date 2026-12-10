@@ -3,7 +3,10 @@
 use crate::{
     completion::{CompletionError, Usage},
     message::ReasoningContent,
-    streaming::{RawStreamingChoice, RawStreamingToolCall, StreamFinal, ToolCallDeltaContent},
+    streaming::{
+        RawStreamingChoice, RawStreamingToolCall, StreamFinal, ToolCallDeltaContent, ToolInputEnd,
+        UnparseableToolInput,
+    },
 };
 
 /// Provider descriptor name reported by the test doubles.
@@ -58,6 +61,8 @@ pub enum MockStreamEvent {
         id: String,
         content: ToolCallDeltaContent,
     },
+    /// Complete a tool input whose arguments arrived as deltas.
+    ToolInputEnd { id: String },
     /// Complete reasoning event.
     Reasoning {
         id: String,
@@ -267,6 +272,10 @@ impl MockStreamEvent {
                 id: fixture_part_id(id),
                 content,
             }),
+            Self::ToolInputEnd { id } => Ok(RawStreamingChoice::ToolInputEnd(ToolInputEnd::new(
+                fixture_part_id(id),
+                UnparseableToolInput::Error,
+            ))),
             Self::Reasoning { id, content } => {
                 // Fixture syntax: a wire-shaped id is both the key and the
                 // durable handle; a legacy minted rendering is a key only.
