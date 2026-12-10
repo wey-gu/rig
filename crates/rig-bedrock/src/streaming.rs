@@ -1170,9 +1170,9 @@ mod tests {
         assert!(
             errors.iter().any(|err| matches!(
                 err,
-                CompletionError::ResponseError(msg) if msg.contains("get_weather")
+                CompletionError::MalformedToolArguments { tool_name, .. } if tool_name == "get_weather"
             )),
-            "malformed tool JSON must yield an error item"
+            "malformed tool JSON must yield a typed error item"
         );
     }
 
